@@ -227,6 +227,7 @@ namespace ChargeDebug.Form
                 var allGroups = GetGroupControlsInTabPage(tabPage);
                 var groups = allGroups.Where(g => ExportGroupKeywords.Any(kw => g.Text.Contains(kw))).ToList();
 
+
                 if (groups.Count == 0)
                 {
                     LogService.Log("当前Tab页未找到匹配的参数组（系统设置/控制参数设置/保护参数设置/PI参数设置/动态响应参数设定），导入终止");
