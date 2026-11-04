@@ -469,6 +469,18 @@ namespace ChargeDebug.Form
                                     cmd.Parameters.AddWithValue("@ArbBaud", form.ArbBaud);
                                     cmd.Parameters.AddWithValue("@DataBaud", form.DataBaud);
                                 }
+                                else if (form.DeviceType == "电能表")
+                                {
+                                    // 电能表：无交流/直流回路，无CAN参数，全部留空
+                                    cmd.Parameters.AddWithValue("@ACNumber", DBNull.Value);
+                                    cmd.Parameters.AddWithValue("@ACAddress", DBNull.Value);
+                                    cmd.Parameters.AddWithValue("@DCNumber", DBNull.Value);
+                                    cmd.Parameters.AddWithValue("@DCAddress", DBNull.Value);
+                                    cmd.Parameters.AddWithValue("@CanMode", DBNull.Value);
+                                    cmd.Parameters.AddWithValue("@TermResistor", DBNull.Value);
+                                    cmd.Parameters.AddWithValue("@ArbBaud", DBNull.Value);
+                                    cmd.Parameters.AddWithValue("@DataBaud", DBNull.Value);
+                                }
                                 else
                                 {
                                     cmd.Parameters.AddWithValue("@ACNumber", DBNull.Value);
@@ -480,6 +492,7 @@ namespace ChargeDebug.Form
                                     cmd.Parameters.AddWithValue("@ArbBaud", DBNull.Value);
                                     cmd.Parameters.AddWithValue("@DataBaud", DBNull.Value);
                                 }
+
 
                                 cmd.ExecuteNonQuery();
                             }

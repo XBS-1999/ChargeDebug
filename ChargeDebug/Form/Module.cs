@@ -13,6 +13,7 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Data;
 using System.IO;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using ZLGAPI;
 
@@ -102,6 +103,13 @@ namespace ChargeDebug.Form
         private uint _voltageCanId;
         private uint _acreadFaultCanId;
         private uint _dcreadFaultCanId;
+
+        // Modbus-TCP 电能表专用
+        private string _protocolType = "";
+        private List<ModbusSignal> _modbusSignals = new List<ModbusSignal>();
+        private string _modbusChannelKey = "";           // 通道 key（ip:port-slaveId）
+        private ushort _modbusTransactionId = 0;          // Modbus TCP 事务ID（每次递增）
+        private System.Threading.Timer _modbusPollTimer;
 
         // 设备状态字段
         private uint _acRunStatus;
@@ -253,12 +261,19 @@ namespace ChargeDebug.Form
             InitializeSaveDirectories();
 
             // 根据模块标识判断通道类型
+            _protocolType = protocolType;   // 加字段，后面轮询/判断用
             if (protocolType == "CAN总线")
                 DetectChannelTypes(title, canSignals);
 
             InitializeComponent();
             InitializeUI();
             ProcessSignals(canSignals);
+
+            // ===== 新增：Modbus 信号入库 =====
+            if (protocolType == "MODBUS")
+            {
+                ProcessModbusSignals(modbusSignals);
+            }
 
             // 初始化UI更新定时器
             _uiUpdateTimer = new System.Threading.Timer(_ =>
@@ -499,6 +514,28 @@ namespace ChargeDebug.Form
             //LogService.Log($"模块 '{title}' 通道检测: AC={_hasACChannel}, DC={_hasDCChannel}");
         }
 
+        private void ProcessModbusSignals(List<ModbusSignal> modbusSignals)
+        {
+            _modbusSignals = modbusSignals ?? new List<ModbusSignal>();
+
+            foreach (var sig in _modbusSignals)
+            {
+                // 表格显示用
+                allSignals.Add(new Showdata
+                {
+                    SystemName = sig.SignalName,
+                    Unit = sig.Unit,
+                });
+                signalData.Add(new Showdata
+                {
+                    SystemName = sig.SignalName,
+                    Unit = sig.Unit,
+                });
+                // 缓存值用，UI 刷新时更新
+                _signalValues[sig.SignalName] = 0;
+            }
+        }
+
         /// <summary>
         /// 初始化上下文菜单
         /// </summary>
@@ -619,12 +656,20 @@ namespace ChargeDebug.Form
         private void Module_Load(object? sender, EventArgs e)
         {
             if (_disposed) return;
-
-            // 确保只初始化一次
             if (!_initialized)
             {
-                Task.Run(() => InitializeCAN(_title));
+                if (_disposed) return;
+                if (_initialized) return;
                 _initialized = true;
+
+                if (_protocolType == "CAN总线")
+                {
+                    Task.Run(() => InitializeCAN(_title));
+                }
+                else if (_protocolType == "MODBUS")
+                {
+                    Task.Run(() => InitializeModbusConnection());
+                }
             }
         }
 
@@ -808,6 +853,173 @@ namespace ChargeDebug.Form
         }
 
         /// <summary>
+        /// 初始化 Modbus-TCP 连接：
+        /// 1. 从 EquipmentModel 取 IP/端口/从站号
+        /// 2. 调 TcpModbusManager.RegisterChannel 建立连接（内部自动重连）
+        /// 3. 订阅连接状态事件
+        /// 4. 启动 1 秒周期轮询
+        /// </summary>
+        private void InitializeModbusConnection()
+        {
+            try
+            {
+                string ip = _equipment.DeviceIP;
+                int port = int.Parse(_equipment.DevicePort);
+                byte slaveId = byte.Parse(_equipment.CanIndex.ToString());
+
+                TcpModbusManager.Instance.Init();
+
+                // 生成通道 key（和 TcpModbusManager 内部一致）
+                _modbusChannelKey = TcpModbusManager.GetChannelKey(ip, port, slaveId);
+
+                // 订阅连接状态变化
+                TcpModbusManager.Instance.OnConnectionStatusChanged += OnModbusConnectionChanged;
+
+                // 注册通道（内部自动建连 + 5秒重连检查）
+                TcpModbusManager.Instance.RegisterChannel(_equipment);
+
+                // 启动轮询：500ms 后首次读，之后每 1000ms
+                _modbusPollTimer = new System.Threading.Timer(ModbusPollCallback, null, 500, 1000);
+                LogService.Log($"{_title} Modbus-TCP 通道 {_modbusChannelKey} 注册成功，信号数: {_modbusSignals.Count}");
+            }
+            catch (Exception ex)
+            {
+                LogService.Log($"{_title} Modbus 初始化失败: {ex.Message}");
+                this.BeginInvoke(new Action(() => IsConnected = false));
+            }
+        }
+
+        /// <summary>
+        /// TcpModbusManager 广播连接状态变化：只处理自己这个通道
+        /// </summary>
+        private void OnModbusConnectionChanged(string channelKey, bool connected)
+        {
+            LogService.Log($"{_title} 连接状态事件: key={channelKey}, 期望key={_modbusChannelKey}, connected={connected}");
+
+            if (_disposed || channelKey != _modbusChannelKey) return;
+
+            this.BeginInvoke(new Action(() =>
+            {
+                IsConnected = connected;
+                if (connected)
+                    _modbusPollTimer?.Change(500, 1000);
+                else
+                    _modbusPollTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            }));
+        }
+
+        /// <summary>
+        /// 周期轮询：对每个 Modbus 信号发 0x03 读保持寄存器
+        /// 报文流程：
+        ///   请求: MBAP头(7字节) + [功能码03 + 起始地址(2) + 寄存器数(2)]
+        ///   响应: MBAP头(7字节) + [功能码03 + 字节数(1) + 寄存器数据(n)]
+        /// </summary>
+        private async void ModbusPollCallback(object state)
+        {
+            if (_disposed || !_moduleSendingEnabled) return;
+
+            bool tcpConnected = TcpModbusManager.Instance.IsChannelConnected(_modbusChannelKey);
+            LogService.Log($"{_title} 轮询: IsChannelConnected={tcpConnected}, key={_modbusChannelKey}");
+
+            this.BeginInvoke(new Action(() => IsConnected = tcpConnected));
+
+            if (!tcpConnected) return;
+
+            string ip = _equipment.DeviceIP;
+            int port = int.Parse(_equipment.DevicePort);
+            byte slaveId = byte.Parse(_equipment.CanIndex.ToString());
+
+            bool anySuccess = false;   // 本轮是否真正收到有效数据
+
+            try
+            {
+                // 通道没连上就直接跳过
+                if (!TcpModbusManager.Instance.IsChannelConnected(_modbusChannelKey))
+                {
+                    this.BeginInvoke(new Action(() => IsConnected = false));
+                    return;
+                }
+
+                foreach (var sig in _modbusSignals)
+                {
+                    ushort regAddr = Convert.ToUInt16(sig.RegisterAddress.ToString(), 16);
+                    ushort regCount = (ushort)sig.RegisterCount;
+
+                    var transmit = new TcpModbusManager.ModbusTcpTransmitData
+                    {
+                        TransactionId = ++_modbusTransactionId,
+                        SlaveId = slaveId,
+                        FuncCode = TcpModbusManager.ModbusDefine.FN_READ_HOLD_REG,
+                        StartAddr = regAddr,
+                        Count = regCount
+                    };
+
+                    TcpModbusManager.Instance.ClearQueue(_modbusChannelKey);
+                    TcpModbusManager.Instance.SendCommand(ip, port, slaveId, transmit);
+
+                    // 等响应 500ms
+                    TcpModbusManager.ModbusTcpReceiveData response = default;
+                    DateTime deadline = DateTime.Now.AddMilliseconds(500);
+                    while (DateTime.Now < deadline)
+                    {
+                        if (TcpModbusManager.Instance._receiveQueues.TryGetValue(_modbusChannelKey, out var queue)
+                            && queue.TryDequeue(out response))
+                        {
+                            break;
+                        }
+                        await Task.Delay(5);
+                    }
+
+                    if (response.IsEmpty()) continue;
+
+                    byte[] regData = new byte[response.Data.Length - 1];
+                    Array.Copy(response.Data, 1, regData, 0, regData.Length);
+
+                    double value = DecodeModbusValue(regData, sig);
+                    _signalValues[sig.SignalName] = value;
+                    anySuccess = true;   // 标记：本轮确实收到了数据
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Log($"{_title} Modbus 读取失败: {ex.Message}");
+            }
+
+            // 关键：按实际收包结果更新连接状态，收不到就红色"未连接"
+            this.BeginInvoke(new Action(() => IsConnected = anySuccess));
+        }
+
+
+        private double DecodeModbusValue(byte[] data, ModbusSignal sig)
+        {
+            if (sig.Length == 32)
+            {
+                byte[] b = ApplyByteOrder(data, sig.ByteOrder);
+                if (BitConverter.IsLittleEndian) Array.Reverse(b);
+                float f = BitConverter.ToSingle(b, 0);
+                return f * sig.Factor + sig.Offset;
+            }
+            else if (sig.Length == 16)
+            {
+                ushort u = (ushort)((data[0] << 8) | data[1]);
+                double v = (sig.Signed == "Signed") ? (short)u : u;
+                return v * sig.Factor + sig.Offset;
+            }
+            return 0;
+        }
+
+        private byte[] ApplyByteOrder(byte[] data, string order)
+        {
+            switch ((order ?? "ABCD").ToUpper())
+            {
+                case "CDAB": return new byte[] { data[2], data[3], data[0], data[1] };
+                case "BADC": return new byte[] { data[1], data[0], data[3], data[2] };
+                case "DCAB": return new byte[] { data[3], data[2], data[1], data[0] };
+                default: return data;
+            }
+        }
+
+        /// <summary>
         /// CAN数据帧处理函数
         /// </summary>
         private void HandleCANFrame(List<CANManager.ZCAN_Receive_Data> frames)
@@ -948,21 +1160,18 @@ namespace ChargeDebug.Form
 
             try
             {
-                string devicePrefix = deviceName.Split("-")[0];
-                string dcPart = deviceName.Split("-")[1];
+                string[] parts = deviceName.Split('-');
+                // 电能表等无"-通道"后缀的设备，直接返回原名称
+                if (parts.Length < 2)
+                    return deviceName;
 
-                // 查找"DC"的位置
+                string devicePrefix = parts[0];
+                string dcPart = parts[1];
+
                 int dcIndex = dcPart.IndexOf("DC");
                 if (dcIndex < 0)
-                {
                     return deviceName;
-                }
-                else
-                {
-                    // 提取DC部分
-                    dcPart = dcPart.Substring(dcIndex); // 去掉斜杠
-                }
-
+                dcPart = dcPart.Substring(dcIndex);
                 return $"{devicePrefix}-{dcPart}";
             }
             catch (Exception ex)
@@ -1923,6 +2132,20 @@ namespace ChargeDebug.Form
         /// </summary>
         private void UpdateStatusDisplay(uint status)
         {
+            // ===== 新增：纯监控设备（电能表）按连接状态显示 =====
+            if (!_hasACChannel && !_hasDCChannel)
+            {
+                UpdateConnectionStatusUI(
+                    _isConnected ? "已连接" : "未连接",
+                    _isConnected ? Color.Green : Color.Red);
+                return;
+            }
+
+            if (_dcRunStatus == 0xFF || _acRunStatus == 0xFF || !_isConnected)
+            {
+                return;
+            }
+
             if (_dcRunStatus == 0xFF || _acRunStatus == 0xFF || !_isConnected)
             {
                 return;
@@ -3997,6 +4220,13 @@ namespace ChargeDebug.Form
 
                 StopFanCycle();
                 _fanTimer?.Dispose();
+
+                // 停 Modbus 轮询定时器
+                _modbusPollTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                _modbusPollTimer?.Dispose();
+
+                // 取消订阅连接状态事件（防内存泄漏）
+                TcpModbusManager.Instance.OnConnectionStatusChanged -= OnModbusConnectionChanged;
 
                 // 注销CAN通道
                 CANManager.Instance.UnregisterChannel(

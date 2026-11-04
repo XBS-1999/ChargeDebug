@@ -213,6 +213,11 @@ namespace ChargeDebug.Form
                     int channel = Math.Max(Convert.ToByte(equipmentLists.ACNumber), Convert.ToByte(equipmentLists.DCNumber));
                     channels += channel;
                 }
+                else if (equipmentLists.DeviceType == "电能表" || equipmentLists.DeviceType == "电池BMS")
+                {
+                    // 电能表：加入监控列表，但不参与 AC/DC 通道数累加
+                    surequipmentList.Add(equipmentLists);
+                }
             }
         }
 
@@ -437,12 +442,20 @@ namespace ChargeDebug.Form
             //DeviceConfig();
             //重新布局
             InitializeUI();
+
             int totalWidth = 0;
-            int value = 0;
-            if (channels <= 4 && channels >0)
-                value = 256 / channels;
-            else
-                value = 64;
+
+            // 先算实际模块总数（充放电通道 + 电能表面板）
+            int totalModules = 0;
+            foreach (var eq in surequipmentList)
+            {
+                bool isMeter = eq.DeviceType == "电能表";
+                totalModules += isMeter
+                    ? 1
+                    : Math.Max(Convert.ToByte(eq.ACNumber), Convert.ToByte(eq.DCNumber));
+            }
+            int value = totalModules > 0 && totalModules <= 4 ? 256 / totalModules : 64;
+            int moduleCount = 0;   // 实际已创建的模块数，用于居中计算
 
             //模块左边空白
             leftSpaceItem = new EmptySpaceItem
@@ -487,12 +500,16 @@ namespace ChargeDebug.Form
                         allModbusSignals = SQLite_Service.GetModbusSignalsByDbc(conn, dbcFileId);
                     }
 
-                    // 获取最大通道数（AC和DC中的较大值）
-                    int maxChannels = Math.Max(Convert.ToByte(equipment.ACNumber), Convert.ToByte(equipment.DCNumber));
+                    bool isMeter = equipment.DeviceType == "电能表";
 
-                    //获取AC,DC起始地址
-                    int acnum = Convert.ToInt32(equipment.ACAddress.Substring(equipment.ACAddress.Length - 1));
-                    int dcnum = Convert.ToInt32(equipment.DCAddress.Substring(equipment.DCAddress.Length - 1));
+                    // 电能表固定 1 个面板，不按 AC/DC 通道拆分
+                    int maxChannels = isMeter
+                        ? 1
+                        : Math.Max(Convert.ToByte(equipment.ACNumber), Convert.ToByte(equipment.DCNumber));
+
+                    // 电能表 AC/DC 地址是 DBNull，跳过解析
+                    int acnum = isMeter ? 0 : Convert.ToInt32(equipment.ACAddress.Substring(equipment.ACAddress.Length - 1));
+                    int dcnum = isMeter ? 0 : Convert.ToInt32(equipment.DCAddress.Substring(equipment.DCAddress.Length - 1));
 
                     for (int i = 0; i < maxChannels; i++)
                     {
@@ -544,10 +561,19 @@ namespace ChargeDebug.Form
                         }
 
                         // 创建模块（同时包含AC和DC通道）
-                        string title = $"{equipment.DeviceName}-通道";
-                        title += i < equipment.ACNumber ? $"AC{acnum}" : "";
-                        title += i < equipment.ACNumber && i < equipment.DCNumber ? "/" : "";
-                        title += i < equipment.DCNumber ? $"DC{dcnum}" : "";
+                        string title;
+                        if (isMeter)
+                        {
+                            // 电能表：只显示设备名，不带 AC/DC
+                            title = equipment.DeviceName;
+                        }
+                        else
+                        {
+                            title = $"{equipment.DeviceName}-通道";
+                            title += i < equipment.ACNumber ? $"AC{acnum}" : "";
+                            title += i < equipment.ACNumber && i < equipment.DCNumber ? "/" : "";
+                            title += i < equipment.DCNumber ? $"DC{dcnum}" : "";
+                        }
 
                         // 创建Module，新增Modbus信号入参区分协议
                         var userControl = new Module(title, equipment, channelCanSignals, channelModbusSignals, protocolType, _userPermissions);
@@ -556,6 +582,7 @@ namespace ChargeDebug.Form
                         // 传递所有必需参数：标题、设备号、通道索引、信号列表
                         //var userControl = new Module(title, equipment, channelSignals, _userPermissions);
                         _modules.Add(userControl); // 存储引用
+                        moduleCount++;   // 计数
 
                         userControl.Margin = new System.Windows.Forms.Padding(0);
                         userControl.MaximumSize = new Size(400, 700);
@@ -612,10 +639,11 @@ namespace ChargeDebug.Form
                 }
 
             }
-            if (channels <= 4)
+            // 居中：按实际创建的模块总宽度算左边距
+            if (moduleCount > 0)
             {
-                int Width = (int)(channels * (400 + value) - value);
-                int remainingWidth = (rootGroup.Width - Width) / 2;
+                int actualWidth = moduleCount * 400 + (moduleCount - 1) * value;
+                int remainingWidth = Math.Max(0, (rootGroup.Width - actualWidth) / 2);
                 leftSpaceItem.MinSize = new Size(remainingWidth, 700);
                 leftSpaceItem.MaxSize = new Size(remainingWidth, 700);
             }
@@ -647,8 +675,14 @@ namespace ChargeDebug.Form
             // 为每个设备创建新定时器
             foreach (var equipment in surequipmentList)
             {
+                // 电能表/MODBUS 设备不发 CAN 时间同步帧，跳过
+                if (equipment.DeviceType == "电能表") continue;
+                if (equipment.CanType == "RS485-MODBUS" || equipment.CanType == "TCP-MODBUS") continue;
+                // DeviceIndex 是 int?，空值跳过（电能表/无CAN设备没分配索引）
+                if (equipment.DeviceIndex == null) continue;
+
                 var timer = new System.Threading.Timer(SendDevicePeriodicMessage, equipment, 1000, 1000);
-                _deviceTimers[Convert.ToByte(equipment.DeviceIndex)] = timer;
+                _deviceTimers[Convert.ToByte(equipment.DeviceIndex.Value)] = timer;
             }
         }
 

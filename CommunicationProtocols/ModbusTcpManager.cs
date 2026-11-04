@@ -94,18 +94,13 @@ namespace ChargeDebug.Service
                 var channelKeys = _equipmentInfo.Keys.ToList();
                 foreach (var channelKey in channelKeys)
                 {
-                    bool isRegistered = _socketClients.ContainsKey(channelKey);
-                    if (isRegistered && CheckTimeout(channelKey))
+                    // 只检查 TCP 是否还连着，不再因为"没收到数据"就重连
+                    bool tcpConnected = _socketClients.TryGetValue(channelKey, out var client)
+                                        && client != null && client.Connected;
+
+                    if (!tcpConnected)
                     {
-                        LogService.Log($"Modbus设备{channelKey} 通信超时，尝试重连...");
-                        if (_equipmentInfo.TryGetValue(channelKey, out var equipment))
-                        {
-                            RegisterChannel(equipment, true);
-                        }
-                    }
-                    else if (!isRegistered)
-                    {
-                        LogService.Log($"Modbus设备{channelKey} 未连接，尝试重连...");
+                        LogService.Log($"Modbus设备{channelKey} TCP断开，尝试重连...");
                         if (_equipmentInfo.TryGetValue(channelKey, out var equipment))
                         {
                             RegisterChannel(equipment, true);
@@ -118,6 +113,7 @@ namespace ChargeDebug.Service
                 LogService.Log($"Modbus重连检查异常: {ex.Message}");
             }
         }
+
 
         private bool CheckTimeout(string channelKey)
         {
