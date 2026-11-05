@@ -134,6 +134,11 @@ namespace ChargeDebug.Service
         private bool _isRunning;
         private static readonly object _registerLock = new object();
 
+        /// <summary>
+        /// 透传模式：收到原始字节就触发（不解析MBAP）
+        /// </summary>
+        public event Action<string, byte[]> OnRawDataReceived;
+
         public event Action<string, bool> OnConnectionStatusChanged;
 
         private readonly ConcurrentDictionary<string, bool> _connectionStatus = new ConcurrentDictionary<string, bool>();
@@ -152,8 +157,8 @@ namespace ChargeDebug.Service
             new ConcurrentDictionary<string, Action<List<ModbusTcpReceiveData>>>();
 
         // 独立信号字典：key=寄存器地址，value=Modbus专属信号列表（不和CAN SignalInfo混用）
-        private readonly ConcurrentDictionary<ushort, List<ModbusSignalInfo>> _signalDefinitions =
-            new ConcurrentDictionary<ushort, List<ModbusSignalInfo>>();
+        private readonly ConcurrentDictionary<ushort, List<ModbusSignal>> _signalDefinitions =
+            new ConcurrentDictionary<ushort, List<ModbusSignal>>();
         #endregion
 
         #region 公共接口
@@ -179,7 +184,8 @@ namespace ChargeDebug.Service
         }
 
         /// <summary>
-        /// 注册/重连Modbus通道，入参共用EquipmentModel
+        /// 注册/重连Modbus通道
+        /// 新逻辑：先建立TCP连接，成功了才报"已连接"，失败了才报"断开"
         /// </summary>
         public void RegisterChannel(EquipmentModel equipment, bool isReconnect = false)
         {
@@ -187,58 +193,70 @@ namespace ChargeDebug.Service
             {
                 string key = GetChannelKey(equipment.DeviceIP, int.Parse(equipment.DevicePort), byte.Parse(equipment.CanIndex.ToString()));
 
+                // 已经连着就跳过
                 if (_socketClients.ContainsKey(key) && !isReconnect)
                 {
-                    UpdateConnectionStatus(key, true);
-                    LogService.Log($"{equipment.DeviceName}已在线，跳过重复连接");
-                    return;
-                }
-                else
-                {
-                    LogService.Log($"{equipment.DeviceName}断开，执行重连流程");
+                    if (_socketClients[key].Connected)
+                    {
+                        UpdateConnectionStatus(key, true);
+                        LogService.Log($"{equipment.DeviceName}已在线，跳过重复连接");
+                        return;
+                    }
                 }
 
                 try
                 {
+                    // 如果是重连，先清掉旧的
                     if (isReconnect || _socketClients.ContainsKey(key))
                     {
-                        UnregisterChannel(equipment.DeviceIP, int.Parse(equipment.DevicePort), byte.Parse(equipment.CanIndex.ToString()));
+                        try
+                        {
+                            if (_socketClients.TryGetValue(key, out var oldClient))
+                            {
+                                oldClient.Client?.Shutdown(SocketShutdown.Both);
+                                oldClient.Close();
+                            }
+                        }
+                        catch { }
+                        _socketClients.Remove(key);
                         Thread.Sleep(10);
                     }
 
                     _equipmentInfo[key] = equipment;
-                    UpdateConnectionStatus(key, false);
 
+                    // ===== 先建立TCP连接，成功了再更新状态 =====
                     TcpClient client = new TcpClient();
                     client.ReceiveBufferSize = ModbusDefine.RECV_BUFFER_SIZE;
                     client.SendBufferSize = ModbusDefine.SEND_BUFFER_SIZE;
                     client.NoDelay = true;
 
-                    bool connectOk = client.ConnectAsync(equipment.DeviceIP, int.Parse(equipment.DevicePort)).Wait(100);
+                    bool connectOk = client.ConnectAsync(equipment.DeviceIP, int.Parse(equipment.DevicePort)).Wait(1000);
+
                     if (!connectOk || !client.Connected)
                     {
-                        LogService.Log($"{equipment.DeviceName} TCP连接失败");
+                        // 连接失败：才报断开
                         client.Close();
+                        UpdateConnectionStatus(key, false);
+                        LogService.Log($"{equipment.DeviceName} TCP连接失败");
                         return;
                     }
 
+                    // ===== 连接成功：才报已连接 =====
                     _socketClients[key] = client;
                     UpdateConnectionStatus(key, true);
                     _lastReceiveTime[key] = DateTime.Now;
                     _receiveQueues.GetOrAdd(key, new ConcurrentQueue<ModbusTcpReceiveData>());
-
                     LogService.Log($"{equipment.DeviceName}{(isReconnect ? "重连" : "连接")}成功: {key}");
                 }
                 catch (Exception ex)
                 {
                     UpdateConnectionStatus(key, false);
                     LogService.Log($"{(isReconnect ? "重连" : "注册")}{equipment.DeviceName}失败: {ex.Message}");
-                    throw new ApplicationException(ex.Message);
                 }
-
                 EnsureReceiveThreadRunning();
             }
         }
+
 
         public bool RegisterChannels(EquipmentModel equipment)
         {
@@ -307,15 +325,38 @@ namespace ChargeDebug.Service
         }
 
         /// <summary>
+        /// 透传模式下发送原始 RTU 帧（不加 MBAP 头）
+        /// </summary>
+        public bool SendRaw(string channelKey, byte[] data)
+        {
+            try
+            {
+                if (_socketClients.TryGetValue(channelKey, out var client) && client.Connected)
+                {
+                    client.Client.Send(data);
+                    string hex = BitConverter.ToString(data).Replace("-", " ");
+                    LogService.Log($"Modbus通道{channelKey} 发送(RTU): {hex}");
+                    return true;
+                }
+                return false;
+            }
+            catch (Exception ex)
+            {
+                LogService.Log($"Modbus通道{channelKey} 发送RTU失败: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
         /// 注册Modbus专属信号（独立ModbusSignalInfo，不共用CAN SignalInfo）
         /// </summary>
-        public void RegisterSignals(ushort regAddr, List<ModbusSignalInfo> signals)
+        public void RegisterSignals(ushort regAddr, List<ModbusSignal> signals)
         {
             _signalDefinitions.AddOrUpdate(regAddr, signals, (addr, old) => signals);
         }
 
         #region Modbus独立信号解析方法（内部逻辑复刻CAN，但入参为ModbusSignalInfo）
-        public ulong ExtractRawValue(byte[] regData, ModbusSignalInfo signal)
+        public ulong ExtractRawValue(byte[] regData, ModbusSignal signal)
         {
             ulong rawVal = 0;
             int totalBits = regData.Length * 8;
@@ -347,7 +388,7 @@ namespace ChargeDebug.Service
             return rawVal;
         }
 
-        public byte[] SetRawValue(byte[] regData, ModbusSignalInfo signal, long rawValue)
+        public byte[] SetRawValue(byte[] regData, ModbusSignal signal, long rawValue)
         {
             int totalBits = regData.Length * 8;
             if (signal.StartBit + signal.Length > totalBits)
@@ -382,7 +423,7 @@ namespace ChargeDebug.Service
             return regData;
         }
 
-        public double ConvertToPhysicalValue(ulong rawValue, ModbusSignalInfo signal)
+        public double ConvertToPhysicalValue(ulong rawValue, ModbusSignal signal)
         {
             bool isSigned = signal.Signed == "Signed";
             long rawSigned = isSigned
@@ -502,7 +543,17 @@ namespace ChargeDebug.Service
                     try
                     {
                         int readLen = client.Client.Receive(recvBuffer, SocketFlags.None);
-                        if (readLen <= 0) continue;
+                        if (readLen > 0)
+                        {
+                            byte[] rawData = new byte[readLen];
+                            Array.Copy(recvBuffer, rawData, readLen);
+
+                            // 加这行
+                            //LogService.Log($"通道{key} 收到原始字节: {readLen}字节");
+
+                            // 透传模式：直接抛原始字节
+                            OnRawDataReceived?.Invoke(key, rawData);
+                        }
 
                         ModbusTcpReceiveData frame = ParseModbusFrame(recvBuffer, readLen);
                         if (frame.IsEmpty()) continue;
@@ -758,20 +809,4 @@ namespace ChargeDebug.Service
         }
         #endregion
     }
-
-    #region Modbus独立信号模型（不和CAN SignalInfo共用）
-    /// <summary>
-    /// Modbus寄存器专属信号，独立实体，与CAN SignalInfo隔离
-    /// </summary>
-    public class ModbusSignalInfo
-    {
-        public ushort StartRegAddr { get; set; }
-        public int StartBit { get; set; }
-        public int Length { get; set; }
-        public string ByteOrder { get; set; } // Inter小端 / Motorola大端
-        public string Signed { get; set; }     // Signed / Unsigned
-        public double Factor { get; set; }
-        public double Offset { get; set; }
-    }
-    #endregion
 }

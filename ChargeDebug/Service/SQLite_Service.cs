@@ -427,7 +427,7 @@ namespace ChargeDebug.Service
                     {
                         signals.Add(new ModbusSignal
                         {
-                            SignalID = reader.GetInt64(0),
+                            SignalID = reader.GetInt32(0),
                             SignalName = reader.GetString(2),
                             CorrespondenceAddress = reader.GetString(3),
                             FunctionCode = reader.GetString(4),
