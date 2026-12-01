@@ -572,12 +572,12 @@ namespace ChargeDebug.Form
         {
             contextMenu = new ContextMenuStrip();
             var dataselection = new ToolStripMenuItem("数据选择");
-            var parameterset = new ToolStripMenuItem("参数设置");
             var shutDown = new ToolStripMenuItem("停止测试");
+            var parameterset = new ToolStripMenuItem("参数设置");
             var clearfault = new ToolStripMenuItem("清除故障");
             var lowvoltage = new ToolStripMenuItem("电压低档");
-            var gavoltage = new ToolStripMenuItem("风扇启动");
-            var fanStop = new ToolStripMenuItem("风扇停止");
+            //var gavoltage = new ToolStripMenuItem("风扇启动");
+            //var fanStop = new ToolStripMenuItem("风扇停止");
             
 
             dataselection.Click += ShowSignalSelector;
@@ -585,10 +585,11 @@ namespace ChargeDebug.Form
             shutDown.Click += ShutDown;
             clearfault.Click += Clearfault;
             lowvoltage.Click += Wvoltage;
-            gavoltage.Click += Gavoltage;
-            fanStop.Click += FanStop;
+            //gavoltage.Click += Gavoltage;
+            //fanStop.Click += FanStop;
 
-            contextMenu.Items.AddRange(new[] { dataselection, parameterset, shutDown, clearfault, gavoltage, fanStop });
+            //contextMenu.Items.AddRange(new[] { dataselection, shutDown, parameterset, clearfault, gavoltage, fanStop });
+            contextMenu.Items.AddRange(new[] { dataselection, shutDown, parameterset, clearfault });
 
             // 根据通道类型动态创建启动菜单项
             // 如果包含AC通道，添加AC启动选项
@@ -603,13 +604,22 @@ namespace ChargeDebug.Form
             {
                 var dcPowerOn = new ToolStripMenuItem("启动测试");
                 dcPowerOn.Click += PoweronAsync;
+                var autocalibration = new ToolStripMenuItem("打开自动校准");
+                autocalibration.Click += AutoCalibration;
+                var disableautoCal = new ToolStripMenuItem("关闭自动校准");
+                disableautoCal.Click += DisableAutoCal;
+
                 if (_hasACChannel)
                 {
-                    contextMenu.Items.Insert(2, dcPowerOn); // 插入到第三个位置
+                    contextMenu.Items.Insert(2, dcPowerOn);
+                    contextMenu.Items.Insert(6, autocalibration);
+                    contextMenu.Items.Insert(7, disableautoCal);
                 }
                 else
                 {
-                    contextMenu.Items.Insert(1, dcPowerOn); // 插入到第二个位置
+                    contextMenu.Items.Insert(1, dcPowerOn);
+                    contextMenu.Items.Insert(5, autocalibration);
+                    contextMenu.Items.Insert(6, disableautoCal);
                 }
             }
 
@@ -3168,6 +3178,74 @@ namespace ChargeDebug.Form
 
             XtraMessageBox.Show("清除故障成功");
             LogService.Log("清除故障成功");
+        }
+
+        /// <summary>
+        /// 打开自动校准
+        /// </summary>
+        private async void AutoCalibration(object? sender, EventArgs e)
+        {
+            try
+            {
+                // 状态判断：DC 待机 0x00 允许下发
+                if (_dcRunStatus != 0x00)
+                {
+                    XtraMessageBox.Show("当前DC状态不允许打开自动校准！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    LogService.Log($"打开自动校准失败，当前DC运行状态：0x{_dcRunStatus:X2}");
+                    return;
+                }
+
+                bool ok = await _startupManager.SendStepParams12YCC(true);
+                if (ok)
+                {
+                    XtraMessageBox.Show("自动校准打开成功");
+                    LogService.Log($"{_title} 自动校准打开成功");
+                }
+                else
+                {
+                    XtraMessageBox.Show("自动校准打开下发失败");
+                    LogService.Log($"{_title} 自动校准打开下发失败");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Log($"{_title} 打开自动校准异常：{ex.Message}");
+                XtraMessageBox.Show($"打开自动校准异常：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+        
+        /// <summary>
+        /// 关闭自动校准
+        /// </summary>
+        private async void DisableAutoCal(object? sender, EventArgs e)
+        {
+            try
+            {
+                // 状态判断：DC 待机 0x00 允许下发
+                if (_dcRunStatus != 0x00)
+                {
+                    XtraMessageBox.Show("当前DC状态不允许关闭自动校准！", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    LogService.Log($"关闭自动校准失败，当前DC运行状态：0x{_dcRunStatus:X2}");
+                    return;
+                }
+
+                bool ok = await _startupManager.SendStepParams12YCC(false);
+                if (ok)
+                {
+                    XtraMessageBox.Show("自动校准关闭成功");
+                    LogService.Log($"{_title} 自动校准关闭成功");
+                }
+                else
+                {
+                    XtraMessageBox.Show("自动校准关闭下发失败");
+                    LogService.Log($"{_title} 自动校准关闭下发失败");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Log($"{_title} 关闭自动校准异常：{ex.Message}");
+                XtraMessageBox.Show($"关闭自动校准异常：{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
 
         /// <summary>

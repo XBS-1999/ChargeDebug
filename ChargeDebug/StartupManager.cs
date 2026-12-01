@@ -1190,6 +1190,76 @@ namespace ChargeDebug
         }
 
         /// <summary>
+        /// 12YCC 下发步参数指令
+        /// </summary>
+        /// <param name="autoCalEnable">自动校准：true开启(Byte3=0x01)，false关闭(Byte3=0x00)</param>
+        /// <returns>true: 下发且校验应答成功；false: 重试耗尽仍应答异常/无应答</returns>
+        public async Task<bool> SendStepParams12YCC(bool autoCalEnable)
+        {
+            // 常量定义，方便后续协议修改
+            const int MaxRetryCount = 5;
+            const int FrameTimeoutMs = 50;
+            const int RetryIntervalMs = 50;
+            const uint SendCanIdBase = 0x120CC;
+            const uint SendCanIdStep = 0x100;
+            const uint ReceiveCanIdBase = 0x1CC20;
+            const uint ReceiveCanIdStep = 0x01;
+
+            try
+            {
+                // 解析通道号：适配【交流A柜-通道AC1/DC1】【交流A柜-通道DC2】格式
+                if (!TryParseChannelNumber(_title, out uint channelNum))
+                {
+                    throw new InvalidOperationException($"无法从标题【{_title}】解析通道号，格式示例：交流A柜-通道AC1/DC1");
+                }
+
+                // 计算收发CAN ID
+                uint sendCanId = SendCanIdBase + (channelNum - 1) * SendCanIdStep;
+                uint receiveCanId = ReceiveCanIdBase + (channelNum - 1) * ReceiveCanIdStep;
+
+                // 构造8字节指令，Byte3控制自动校准：1开启，0关闭
+                byte[] data = new byte[8];
+                data[3] = autoCalEnable ? (byte)0x01 : (byte)0x00;
+                // 其余字节默认0
+
+                string channelKey = CANManager.GetChannelKey(_equipment.DeviceIndex, _equipment.CanIndex);
+
+                for (int retry = 0; retry < MaxRetryCount; retry++)
+                {
+                    // 发送CAN帧
+                    CANManager.Instance.SendCommand(
+                        _equipment.DeviceIndex,
+                        _equipment.CanIndex,
+                        sendCanId,
+                        data);
+
+                    // 等待应答
+                    var response = await CANManager.Instance.ReceiveFrameAsync(channelKey, receiveCanId, FrameTimeoutMs);
+
+                    // 收到应答 且 数据完全匹配 → 成功退出
+                    if (response.data != null && data.SequenceEqual(response.data))
+                    {
+                        return true;
+                    }
+
+                    // 不匹配 / 无应答，延时后重试（最后一次不用等）
+                    if (retry != MaxRetryCount - 1)
+                    {
+                        await Task.Delay(RetryIntervalMs);
+                    }
+                }
+
+                // 全部重试用完，应答校验失败
+                return false;
+            }
+            catch (Exception ex)
+            {
+                // 带上内部异常堆栈，方便排查
+                throw new Exception($"发送步参数指令12YCC失败: {ex.Message}", ex);
+            }
+        }
+
+        /// <summary>
         /// 发送停机指令22YCC
         /// </summary>
         public async Task<bool> StopDeviceAsync()
@@ -1325,6 +1395,24 @@ namespace ChargeDebug
             {
                 throw new Exception($"发送停机指令2AXCC失败: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// 从标题解析通道号，支持格式：交流A柜-通道AC1/DC1、交流A柜-通道DC2
+        /// 提取 AC/DC 后面的数字作为通道号
+        /// </summary>
+        private static bool TryParseChannelNumber(string title, out uint channelNum)
+        {
+            channelNum = 0;
+            if (string.IsNullOrWhiteSpace(title))
+                return false;
+
+            // 正则：匹配 通道AC数字 或者 通道DC数字
+            var match = System.Text.RegularExpressions.Regex.Match(title, @"通道(?:AC|DC)(\d+)");
+            if (!match.Success)
+                return false;
+
+            return uint.TryParse(match.Groups[1].Value, out channelNum) && channelNum > 0;
         }
     }
 }
