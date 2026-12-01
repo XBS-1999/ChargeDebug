@@ -13,7 +13,9 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Data;
 using System.IO;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Timers;
 using ZLGAPI;
 
 #pragma warning disable
@@ -102,6 +104,40 @@ namespace ChargeDebug.Form
         private uint _voltageCanId;
         private uint _acreadFaultCanId;
         private uint _dcreadFaultCanId;
+
+        // ==================== Modbus 电能表专用字段 ====================
+        // 电能表信号列表（从数据库 ModbusSignals 表读取）
+        private List<ModbusSignal> _modbusSignals = new List<ModbusSignal>();
+
+        // TcpModbusManager 通道 key 格式: "ip:port-slaveId"
+        // 例如 "192.168.1.100:502-1"
+        private string _modbusChannelKey = "";
+
+        // 轮询定时器：一问一答模式
+        // 发一帧 → 等响应 → 收到后再发下一帧
+        private System.Threading.Timer _modbusPollTimer;
+
+        // 是否正在等待电表响应（防止连续发帧）
+        private bool _waitingResponse = false;
+
+        // 记录发送时间，用于超时判断
+        private DateTime _sendTime;
+
+        // 响应超时时间：1.5秒没收到就放弃，跳下一个信号
+        private const int ResponseTimeoutMs = 1500;
+
+        // 当前正在轮询的信号索引（按顺序逐个读）
+        private int _signalIndex = 0;
+
+        // 当前正在等待响应的信号（收到数据后用来解析）
+        private ModbusSignal _currentSignal = null;
+
+        // 通讯类型："CAN总线" 或 "MODBUS"
+        private string _protocolType = "";
+
+        // Modbus接收缓冲区（处理TCP分包）
+        private byte[] _recvBuffer = new byte[256];
+        private int _recvBufferLen = 0;
 
         // 设备状态字段
         private uint _acRunStatus;
@@ -253,12 +289,20 @@ namespace ChargeDebug.Form
             InitializeSaveDirectories();
 
             // 根据模块标识判断通道类型
+            _protocolType = protocolType;   // 加字段，后面轮询/判断用
+            _modbusSignals = modbusSignals ?? new List<ModbusSignal>();
             if (protocolType == "CAN总线")
                 DetectChannelTypes(title, canSignals);
 
             InitializeComponent();
             InitializeUI();
             ProcessSignals(canSignals);
+
+            // ===== 新增：Modbus 信号入库 =====
+            if (protocolType == "MODBUS")
+            {
+                ProcessModbusSignals(modbusSignals);
+            }
 
             // 初始化UI更新定时器
             _uiUpdateTimer = new System.Threading.Timer(_ =>
@@ -499,6 +543,28 @@ namespace ChargeDebug.Form
             //LogService.Log($"模块 '{title}' 通道检测: AC={_hasACChannel}, DC={_hasDCChannel}");
         }
 
+        private void ProcessModbusSignals(List<ModbusSignal> modbusSignals)
+        {
+            _modbusSignals = modbusSignals ?? new List<ModbusSignal>();
+
+            foreach (var sig in _modbusSignals)
+            {
+                // 表格显示用
+                allSignals.Add(new Showdata
+                {
+                    SystemName = sig.SignalName,
+                    Unit = sig.Unit,
+                });
+                signalData.Add(new Showdata
+                {
+                    SystemName = sig.SignalName,
+                    Unit = sig.Unit,
+                });
+                // 缓存值用，UI 刷新时更新
+                _signalValues[sig.SignalName] = 0;
+            }
+        }
+
         /// <summary>
         /// 初始化上下文菜单
         /// </summary>
@@ -619,12 +685,20 @@ namespace ChargeDebug.Form
         private void Module_Load(object? sender, EventArgs e)
         {
             if (_disposed) return;
-
-            // 确保只初始化一次
             if (!_initialized)
             {
-                Task.Run(() => InitializeCAN(_title));
+                if (_disposed) return;
+                if (_initialized) return;
                 _initialized = true;
+
+                if (_protocolType == "CAN总线")
+                {
+                    Task.Run(() => InitializeCAN(_title));
+                }
+                else if (_protocolType == "MODBUS")
+                {
+                    Task.Run(() => InitializeModbusConnection());
+                }
             }
         }
 
@@ -808,6 +882,367 @@ namespace ChargeDebug.Form
         }
 
         /// <summary>
+        /// 初始化 Modbus 连接（485转以太网透传模式）
+        /// 架构：上位机 → TCP → 周立功485网关 → RTU → APM521电表
+        /// 注意：网关是TCP透传模式，上位机要直接发RTU帧（带CRC），不加MBAP头
+        /// </summary>
+        private void InitializeModbusConnection()
+        {
+            try
+            {
+                string ip = _equipment.DeviceIP;
+                int port = int.Parse(_equipment.DevicePort);
+                byte slaveId = byte.Parse(_equipment.CanIndex.ToString());
+
+                TcpModbusManager.Instance.Init();
+                _modbusChannelKey = TcpModbusManager.GetChannelKey(ip, port, slaveId);
+
+                TcpModbusManager.Instance.OnConnectionStatusChanged += OnModbusConnectionChanged;
+                TcpModbusManager.Instance.OnRawDataReceived += OnModbusRawData;
+
+                TcpModbusManager.Instance.RegisterChannel(_equipment);
+
+                _modbusPollTimer = new System.Threading.Timer(ModbusPollCallback, null, 500, 500);
+
+                LogService.Log(_title + " Modbus通道 " + _modbusChannelKey + " 已注册");
+            }
+            catch (Exception ex)
+            {
+                LogService.Log(_title + " Modbus初始化失败: " + ex.Message);
+                this.BeginInvoke(new Action(() => IsConnected = false));
+            }
+        }
+
+
+        /// <summary>
+        /// TCP连接状态变化回调
+        /// 注意：这里只判断TCP连接是否建立，不要求电表必须响应
+        /// 用户要求：连接上网关就算成功，不要求电表一定回数据
+        /// </summary>
+        private void OnModbusConnectionChanged(string channelKey, bool connected)
+        {
+            if (_disposed || channelKey != _modbusChannelKey) return;
+
+            this.BeginInvoke(new Action(() =>
+            {
+                IsConnected = connected;
+                if (connected)
+                {
+                    LogService.Log(_title + " TCP已连接，开始轮询");
+                    _modbusPollTimer?.Change(500, 500);
+                }
+                else
+                {
+                    LogService.Log(_title + " TCP断开，暂停轮询");
+                    _modbusPollTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                    _waitingResponse = false;
+                }
+            }));
+        }
+
+        /// <summary>
+        /// 收到网关透传过来的RTU响应数据
+        /// 帧格式：[从站地址][功能码][字节数][数据...][CRC低字节][CRC高字节]
+        /// 例如读线电压响应：01 03 04 43 F5 55 B1 XX XX
+        /// </summary>
+        private void OnModbusRawData(string channelKey, byte[] data)
+        {
+            if (channelKey != _modbusChannelKey) return;
+            if (!_waitingResponse || _currentSignal == null) return;
+
+            // 把新数据追加到缓冲区
+            byte[] combined = new byte[_recvBufferLen + data.Length];
+            if (_recvBufferLen > 0)
+                Array.Copy(_recvBuffer, 0, combined, 0, _recvBufferLen);
+            Array.Copy(data, 0, combined, _recvBufferLen, data.Length);
+            _recvBufferLen = combined.Length;
+
+            try
+            {
+                // 至少3字节才能读从站地址和功能码
+                if (_recvBufferLen < 3) return;
+
+                // ===== 关键：先检查从站地址是不是自己的 =====
+                byte expectedSlave;
+                string slaveRaw = _currentSignal.CorrespondenceAddress.Trim();
+                if (slaveRaw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                    expectedSlave = byte.Parse(slaveRaw.Substring(2), System.Globalization.NumberStyles.HexNumber);
+                else
+                    expectedSlave = byte.Parse(slaveRaw);
+
+                // 从站地址不匹配，不是自己的响应，丢弃
+                if (combined[0] != expectedSlave)
+                {
+                    // LogService.Log(_title + " 从站地址不匹配(收到:" + combined[0] + " 期望:" + expectedSlave + ")，丢弃");
+                    _recvBufferLen = 0;
+                    return;
+                }
+
+                // 异常响应
+                if ((combined[1] & 0x80) != 0)
+                {
+                    LogService.Log(_title + " 异常响应码: 0x" + combined[2].ToString("X2"));
+                    _recvBufferLen = 0;
+                    NextSignal();
+                    return;
+                }
+
+                if (combined[1] != 0x03)
+                {
+                    LogService.Log(_title + " 非预期功能码: 0x" + combined[1].ToString("X2"));
+                    _recvBufferLen = 0;
+                    NextSignal();
+                    return;
+                }
+
+                int byteCount = combined[2];
+                int expectedLen = 3 + byteCount + 2;
+
+                // 数据没到齐，等下次
+                if (_recvBufferLen < expectedLen)
+                {
+                    Array.Copy(combined, 0, _recvBuffer, 0, _recvBufferLen);
+                    return;
+                }
+
+                // 数据到齐，提取
+                byte[] regData = new byte[byteCount];
+                Array.Copy(combined, 3, regData, 0, byteCount);
+
+                double value = DecodeModbusValue(regData, _currentSignal);
+
+                string sigName = _currentSignal.SignalName;
+                _signalValues[sigName] = value;
+
+                LogService.Log(_title + " " + sigName + " = " + value.ToString("F2") +
+                              " " + _currentSignal.Unit);
+
+                _recvBufferLen = 0;
+                NextSignal();
+            }
+            catch (Exception ex)
+            {
+                LogService.Log(_title + " 解析异常: " + ex.Message);
+                _recvBufferLen = 0;
+                NextSignal();
+            }
+        }
+
+        private void NextSignal()
+        {
+            _waitingResponse = false;
+            _signalIndex++;
+        }
+
+        /// <summary>
+        /// 轮询定时器回调：每500ms执行一次
+        /// 采用一问一答模式：发一帧→等响应→再发下一帧
+        /// </summary>
+        private void ModbusPollCallback(object state)
+        {
+            try
+            {
+                if (_waitingResponse)
+                {
+                    double elapsed = (DateTime.Now - _sendTime).TotalMilliseconds;
+                    if (elapsed > ResponseTimeoutMs)
+                    {
+                        LogService.Log(_title + " 响应超时，跳下一个");
+                        NextSignal();
+                    }
+                    return;
+                }
+
+                if (_modbusSignals == null || _modbusSignals.Count == 0) return;
+
+                if (_signalIndex >= _modbusSignals.Count)
+                    _signalIndex = 0;
+
+                _currentSignal = _modbusSignals[_signalIndex];
+
+                // ===== 从站地址从 CorrespondenceAddress 读取（兼容 "1" 和 "0x01"）=====
+                byte slaveId;
+                string slaveRaw = _currentSignal.CorrespondenceAddress.Trim();
+                if (slaveRaw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                    slaveId = byte.Parse(slaveRaw.Substring(2), System.Globalization.NumberStyles.HexNumber);
+                else
+                    slaveId = byte.Parse(slaveRaw);
+
+                // FunctionCode 解析
+                byte functionCode;
+                string fcRaw = _currentSignal.FunctionCode.Trim();
+                if (fcRaw.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                    functionCode = byte.Parse(fcRaw.Substring(2), System.Globalization.NumberStyles.HexNumber);
+                else
+                    functionCode = byte.Parse(fcRaw);
+
+                // ===== 寄存器地址从 RegisterAddress 读取 =====
+                string addrStr = _currentSignal.RegisterAddress.Replace("0x", "").Replace("0X", "");
+                ushort regAddr = ushort.Parse(addrStr, System.Globalization.NumberStyles.HexNumber);
+
+                ushort regCount = (ushort)_currentSignal.RegisterCount;
+
+                SendModbusRtu(slaveId, functionCode, regAddr, regCount);
+
+                //LogService.Log(_title + " 读[" + _currentSignal.SignalName +
+                //              "] 从站=" + slaveId +
+                //              " 0x" + regAddr.ToString("X4") +
+                //              " count=" + regCount);
+
+                _waitingResponse = true;
+                _sendTime = DateTime.Now;
+            }
+            catch (Exception ex)
+            {
+                LogService.Log(_title + " 轮询异常: " + ex.Message);
+                _waitingResponse = false;
+            }
+        }
+
+
+        /// <summary>
+        /// 组Modbus RTU帧并通过TCP透传发送
+        /// RTU帧格式：[从站地址][功能码][起始地址高][起始地址低][寄存器数高][寄存器数低][CRC低][CRC高]
+        /// 例如读0x2038：01 03 20 38 00 02 4E 06
+        /// </summary>
+        private void SendModbusRtu(byte slaveId, byte functionCode, ushort regAddr, ushort regCount)
+        {
+            byte[] frame = new byte[8];
+            frame[0] = slaveId;
+            frame[1] = functionCode;
+            frame[2] = (byte)(regAddr >> 8);
+            frame[3] = (byte)(regAddr & 0xFF);
+            frame[4] = (byte)(regCount >> 8);
+            // 修复：下面这行原来写的是 regAddr，应该是 regCount
+            frame[5] = (byte)(regCount & 0xFF);   // ← 改这里！
+
+            // CRC16
+            ushort crc = 0xFFFF;
+            for (int i = 0; i < 6; i++)
+            {
+                crc ^= frame[i];
+                for (int j = 0; j < 8; j++)
+                {
+                    if ((crc & 1) == 1)
+                        crc = (ushort)((crc >> 1) ^ 0xA001);
+                    else
+                        crc >>= 1;
+                }
+            }
+            frame[6] = (byte)(crc & 0xFF);
+            frame[7] = (byte)((crc >> 8) & 0xFF);
+
+            TcpModbusManager.Instance.SendRaw(_modbusChannelKey, frame);
+        }
+
+
+        private void ParseModbusResponse(byte[] data)
+        {
+            // RTU 帧：[addr][func][byteCount][d0][d1][d2][d3][crcL][crcH]
+            if (data.Length < 7) return;
+            if (data[0] != 0x01 || data[1] != 0x03) return;
+
+            int byteCount = data[2];
+            if (byteCount != 4) return;
+
+            // 4字节大端 float
+            byte[] fb = new[] { data[3], data[4], data[5], data[6] };
+            if (BitConverter.IsLittleEndian) Array.Reverse(fb);
+            float volts = BitConverter.ToSingle(fb, 0);
+
+            this.BeginInvoke(new Action(() =>
+            {
+                // 更新表格"线电压平均"的值
+                LogService.Log($"{_title} 线电压平均 = {volts:F2} V");
+            }));
+        }
+
+        /// <summary>
+        /// 按信号配置解析Modbus响应数据
+        /// 支持：32位float（IEEE754大端ABCD）、16位int16/uint16
+        /// </summary>
+        private double DecodeModbusValue(byte[] data, ModbusSignal sig)
+        {
+            try
+            {
+                // Length 已经是 int，直接用
+                if (sig.Length == 32)
+                {
+                    // 打印收到的4字节
+                    string hex = data[0].ToString("X2") + " " + data[1].ToString("X2") + " " +
+                                 data[2].ToString("X2") + " " + data[3].ToString("X2");
+                    LogService.Log(_title + " 原始4字节: " + hex);
+
+                    // 按字节序排列4字节
+                    byte b0, b1, b2, b3;
+                    if (sig.ByteOrder == "Motorola")  // 大端ABCD
+                    {
+                        b0 = data[0]; b1 = data[1]; b2 = data[2]; b3 = data[3];
+                    }
+                    else  // Inter小端DCBA
+                    {
+                        b0 = data[3]; b1 = data[2]; b2 = data[1]; b3 = data[0];
+                    }
+
+                    // 手动IEEE754解析
+                    int sign = (b0 & 0x80) != 0 ? -1 : 1;
+                    int exponent = ((b0 & 0x7F) << 1) | ((b1 & 0x80) >> 7);
+                    int mantissa = ((b1 & 0x7F) << 16) | (b2 << 8) | b3;
+
+                    double value;
+                    if (exponent == 0 && mantissa == 0)
+                        value = 0.0;
+                    else if (exponent == 255)
+                        return double.NaN;
+                    else
+                        value = sign * Math.Pow(2, exponent - 127) * (1.0 + mantissa / 8388608.0);
+
+                    // Factor 和 Offset 已经是 double，直接用
+                    return value * sig.Factor + sig.Offset;
+                }
+                else if (sig.Length == 16)
+                {
+                    byte hi, lo;
+                    if (sig.ByteOrder == "Motorola")
+                    {
+                        hi = data[0]; lo = data[1];
+                    }
+                    else
+                    {
+                        hi = data[1]; lo = data[0];
+                    }
+
+                    int raw = (hi << 8) | lo;
+                    double val;
+                    if (sig.Signed == "Signed")
+                        val = (short)raw;
+                    else
+                        val = (ushort)raw;
+
+                    return val * sig.Factor + sig.Offset;
+                }
+
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                LogService.Log(_title + " 解析[" + sig.SignalName + "]失败: " + ex.Message);
+                return 0;
+            }
+        }
+
+        private byte[] ApplyByteOrder(byte[] data, string order)
+        {
+            switch ((order ?? "ABCD").ToUpper())
+            {
+                case "CDAB": return new byte[] { data[2], data[3], data[0], data[1] };
+                case "BADC": return new byte[] { data[1], data[0], data[3], data[2] };
+                case "DCAB": return new byte[] { data[3], data[2], data[1], data[0] };
+                default: return data;
+            }
+        }
+
+        /// <summary>
         /// CAN数据帧处理函数
         /// </summary>
         private void HandleCANFrame(List<CANManager.ZCAN_Receive_Data> frames)
@@ -948,21 +1383,18 @@ namespace ChargeDebug.Form
 
             try
             {
-                string devicePrefix = deviceName.Split("-")[0];
-                string dcPart = deviceName.Split("-")[1];
+                string[] parts = deviceName.Split('-');
+                // 电能表等无"-通道"后缀的设备，直接返回原名称
+                if (parts.Length < 2)
+                    return deviceName;
 
-                // 查找"DC"的位置
+                string devicePrefix = parts[0];
+                string dcPart = parts[1];
+
                 int dcIndex = dcPart.IndexOf("DC");
                 if (dcIndex < 0)
-                {
                     return deviceName;
-                }
-                else
-                {
-                    // 提取DC部分
-                    dcPart = dcPart.Substring(dcIndex); // 去掉斜杠
-                }
-
+                dcPart = dcPart.Substring(dcIndex);
                 return $"{devicePrefix}-{dcPart}";
             }
             catch (Exception ex)
@@ -1923,6 +2355,20 @@ namespace ChargeDebug.Form
         /// </summary>
         private void UpdateStatusDisplay(uint status)
         {
+            // ===== 新增：纯监控设备（电能表）按连接状态显示 =====
+            if (!_hasACChannel && !_hasDCChannel)
+            {
+                UpdateConnectionStatusUI(
+                    _isConnected ? "已连接" : "未连接",
+                    _isConnected ? Color.Green : Color.Red);
+                return;
+            }
+
+            if (_dcRunStatus == 0xFF || _acRunStatus == 0xFF || !_isConnected)
+            {
+                return;
+            }
+
             if (_dcRunStatus == 0xFF || _acRunStatus == 0xFF || !_isConnected)
             {
                 return;
@@ -3997,6 +4443,15 @@ namespace ChargeDebug.Form
 
                 StopFanCycle();
                 _fanTimer?.Dispose();
+
+                // 停 Modbus 轮询定时器
+                _modbusPollTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                _modbusPollTimer?.Dispose();
+                _modbusPollTimer = null;
+
+                // 取消订阅事件（防内存泄漏）
+                TcpModbusManager.Instance.OnConnectionStatusChanged -= OnModbusConnectionChanged;
+                TcpModbusManager.Instance.OnRawDataReceived -= OnModbusRawData;
 
                 // 注销CAN通道
                 CANManager.Instance.UnregisterChannel(

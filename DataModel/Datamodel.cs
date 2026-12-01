@@ -87,30 +87,28 @@ namespace DataModel
         public string Unit { get; set; }
     }
 
-
-
     /// <summary>
-    /// Modbus信号信息类
+    /// Modbus信号配置（对应数据库 ModbusSignals 表）
     /// </summary>
     public class ModbusSignal
     {
-        public string? DeviceName { get; set; }
-        public long SignalID { get; set; }
-        public long DbcFileId { get; set; }
-        public string? SignalName { get; set; }
-        public string? CorrespondenceAddress { get; set; }
-        public string? FunctionCode { get; set; }
-        public string? RegisterAddress { get; set; }
-        public int RegisterCount { get; set; }
+        public int SignalID { get; set; }
+        public int DbcFileId { get; set; }
+        public string DeviceName { get; set; } = "";        // 设备名称
+        public string SignalName { get; set; } = "";        // 信号名称，如"线电压平均"
+        public string CorrespondenceAddress { get; set; } = "";
+        public string FunctionCode { get; set; } = "03";    // 字符串，如"03"
+        public string RegisterAddress { get; set; } = "";   // 字符串，如"0x2038"
+        public int RegisterCount { get; set; } = 2;          // int，直接用
         public int StartBit { get; set; }
-        public int Length { get; set; }
-        public string? SystemVariableName { get; set; }
-        public string? Unit { get; set; }
-        public string? ByteOrder { get; set; }
-        public string? Signed { get; set; }
-        public double Factor { get; set; }
-        public double Offset { get; set; }
-        public string? ValueRange { get; set; }
+        public int Length { get; set; } = 32;                // int，直接用
+        public string SystemVariableName { get; set; } = "";
+        public string Unit { get; set; } = "";               // 单位，如"V"
+        public string ByteOrder { get; set; } = "Motorola";   // Motorola大端 / Inter小端
+        public string Signed { get; set; } = "Unsigned";
+        public double Factor { get; set; } = 1.0;           // double，直接用
+        public double Offset { get; set; } = 0.0;           // double，直接用
+        public string ValueRange { get; set; } = "";
         public int Orders { get; set; }
         public DateTime CreatedDate { get; set; }
         public DateTime ModifiedDate { get; set; }
@@ -121,7 +119,6 @@ namespace DataModel
         public string Passage { get; set; }
         public string State { get; set; }
     }
-
 
     public class CalibrationSignals
     {

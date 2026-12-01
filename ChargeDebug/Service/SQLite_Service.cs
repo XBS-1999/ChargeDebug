@@ -427,7 +427,7 @@ namespace ChargeDebug.Service
                     {
                         signals.Add(new ModbusSignal
                         {
-                            SignalID = reader.GetInt64(0),
+                            SignalID = reader.GetInt32(0),
                             SignalName = reader.GetString(2),
                             CorrespondenceAddress = reader.GetString(3),
                             FunctionCode = reader.GetString(4),
@@ -454,86 +454,80 @@ namespace ChargeDebug.Service
         /// <summary>
         /// 插入或更新Modbus寄存器
         /// </summary>
-        public static long UpsertModbusSignal(SQLiteConnection conn,
-            long signalId, long dbcFileId, string signalName, string correspondenceAddress, string functionCode, string registerAddress,
-            int registerCount, int startBit,int length, string systemVariableName, string unit, string byteOrder, string signed,
-            double factor, double offset, string valueRange, int orders, SQLiteTransaction transaction = null)
+        public static long UpsertModbusSignal(
+    SQLiteConnection conn, long signalId, long dbcFileId,
+    string signalName, string correspondenceAddress, string functionCode,
+    string registerAddress, int registerCount, int startBit, int length,
+    string systemVariableName, string unit, string byteOrder, string signed,
+    double factor, double offset, string valueRange, int orders,
+    SQLiteTransaction transaction)
         {
-            if (signalId < 0) // 新增
+            if (signalId < 0)
             {
-                const string insertSql = @"INSERT INTO ModbusSignals 
-                                      (DbcFileId, SignalName, CorrespondenceAddress, FunctionCode, RegisterAddress, RegisterCount, StartBit, Length
-                                       SystemVariableName, Unit, ByteOrder, Signed, Factor, Offset, ValueRange, Orders)
-                                      VALUES (@dbcFileId, @signalName, @correspondenceAddress, @functionCode, @registerAddress, @registerCount, @startBit, @length,
-                                              @systemVariableName, @unit, @byteOrder, @signed, @factor, @offset, @valueRange, @orders)
-                                      RETURNING SignalID;";
+                const string sql = @"
+                    INSERT INTO ModbusSignals
+                        (DbcFileId, SignalName, CorrespondenceAddress, FunctionCode, RegisterAddress,
+                         RegisterCount, StartBit, Length, SystemVariableName, Unit, ByteOrder, Signed,
+                         Factor, Offset, ValueRange, Orders)
+                    VALUES
+                        (@dbcFileId, @signalName, @corrAddr, @funcCode, @regAddr,
+                         @regCount, @startBit, @length, @sysVar, @unit, @byteOrder, @signed,
+                         @factor, @offset, @range, @orders);
+                    SELECT last_insert_rowid();";
 
-                using (var cmd = new SQLiteCommand(insertSql, conn, transaction))
-                {
-                    cmd.Parameters.AddWithValue("@dbcFileId", dbcFileId);
-                    cmd.Parameters.AddWithValue("@signalName", signalName);
-                    cmd.Parameters.AddWithValue("@correspondenceAddress", correspondenceAddress);
-                    cmd.Parameters.AddWithValue("@functionCode", functionCode);
-                    cmd.Parameters.AddWithValue("@registerAddress", registerAddress);
-                    cmd.Parameters.AddWithValue("@registerCount", registerCount);
-                    cmd.Parameters.AddWithValue("@startBit", startBit);
-                    cmd.Parameters.AddWithValue("@length", length);
-                    cmd.Parameters.AddWithValue("@systemVariableName", systemVariableName);
-                    cmd.Parameters.AddWithValue("@unit", unit);
-                    cmd.Parameters.AddWithValue("@byteOrder", byteOrder);
-                    cmd.Parameters.AddWithValue("@signed", signed);
-                    cmd.Parameters.AddWithValue("@factor", factor);
-                    cmd.Parameters.AddWithValue("@offset", offset);
-                    cmd.Parameters.AddWithValue("@valueRange", valueRange);
-                    cmd.Parameters.AddWithValue("@orders", orders);
-                    return (long)cmd.ExecuteScalar();
-                }
+                using var cmd = new SQLiteCommand(sql, conn, transaction);
+                cmd.Parameters.AddWithValue("@dbcFileId", dbcFileId);
+                cmd.Parameters.AddWithValue("@signalName", signalName ?? "");
+                cmd.Parameters.AddWithValue("@corrAddr", correspondenceAddress ?? "");
+                cmd.Parameters.AddWithValue("@funcCode", functionCode ?? "");
+                cmd.Parameters.AddWithValue("@regAddr", registerAddress ?? "");
+                cmd.Parameters.AddWithValue("@regCount", registerCount);
+                cmd.Parameters.AddWithValue("@startBit", startBit);
+                cmd.Parameters.AddWithValue("@length", length);
+                cmd.Parameters.AddWithValue("@sysVar", systemVariableName ?? "");
+                cmd.Parameters.AddWithValue("@unit", unit ?? "");
+                cmd.Parameters.AddWithValue("@byteOrder", byteOrder ?? "Inter");
+                cmd.Parameters.AddWithValue("@signed", signed ?? "Unsigned");
+                cmd.Parameters.AddWithValue("@factor", factor);
+                cmd.Parameters.AddWithValue("@offset", offset);
+                cmd.Parameters.AddWithValue("@range", valueRange ?? "");
+                cmd.Parameters.AddWithValue("@orders", orders);
+                return (long)cmd.ExecuteScalar();
             }
             else
             {
-                const string updateSql = @"UPDATE ModbusSignals SET
-                                           DbcFileId = @dbcFileId,
-                                           SignalName = @signalName,
-                                           CorrespondenceAddress = @correspondenceAddress,
-                                           FunctionCode = @functionCode,
-                                           RegisterAddress = @registerAddress, 
-                                           RegisterCount = @registerCount, 
-                                           StartBit  = @startBit, 
-                                           Length  = @length, 
-                                           SystemVariableName = @systemVariableName, 
-                                           Unit = @unit, 
-                                           ByteOrder = @byteOrder, 
-                                           Signed = @signed, 
-                                           Factor = @factor, 
-                                           Offset = @offset,
-                                           ValueRange = @valueRange, 
-                                           Orders = @orders
-                                           WHERE SignalID = @id";
+                const string sql = @"
+                    UPDATE ModbusSignals SET
+                        DbcFileId=@dbcFileId, SignalName=@signalName, CorrespondenceAddress=@corrAddr,
+                        FunctionCode=@funcCode, RegisterAddress=@regAddr, RegisterCount=@regCount,
+                        StartBit=@startBit, Length=@length, SystemVariableName=@sysVar,
+                        Unit=@unit, ByteOrder=@byteOrder, Signed=@signed,
+                        Factor=@factor, Offset=@offset, ValueRange=@range, Orders=@orders
+                    WHERE SignalID=@signalId;";
 
-                using (var cmd = new SQLiteCommand(updateSql, conn, transaction))
-                {
-                    cmd.Parameters.AddWithValue("@id", signalId);
-                    cmd.Parameters.AddWithValue("@dbcFileId", dbcFileId);
-                    cmd.Parameters.AddWithValue("@signalName", signalName);
-                    cmd.Parameters.AddWithValue("@correspondenceAddress", correspondenceAddress);
-                    cmd.Parameters.AddWithValue("@functionCode", functionCode);
-                    cmd.Parameters.AddWithValue("@registerAddress", registerAddress);
-                    cmd.Parameters.AddWithValue("@registerCount", registerCount);
-                    cmd.Parameters.AddWithValue("@startBit", startBit);
-                    cmd.Parameters.AddWithValue("@length", length);
-                    cmd.Parameters.AddWithValue("@systemVariableName", systemVariableName);
-                    cmd.Parameters.AddWithValue("@unit", unit);
-                    cmd.Parameters.AddWithValue("@byteOrder", byteOrder);
-                    cmd.Parameters.AddWithValue("@signed", signed);
-                    cmd.Parameters.AddWithValue("@factor", factor);
-                    cmd.Parameters.AddWithValue("@offset", offset);
-                    cmd.Parameters.AddWithValue("@valueRange", valueRange);
-                    cmd.Parameters.AddWithValue("@orders", orders);
-                    cmd.ExecuteNonQuery();
-                    return signalId;
-                }
+                using var cmd = new SQLiteCommand(sql, conn, transaction);
+                cmd.Parameters.AddWithValue("@signalId", signalId);
+                cmd.Parameters.AddWithValue("@dbcFileId", dbcFileId);
+                cmd.Parameters.AddWithValue("@signalName", signalName ?? "");
+                cmd.Parameters.AddWithValue("@corrAddr", correspondenceAddress ?? "");
+                cmd.Parameters.AddWithValue("@funcCode", functionCode ?? "");
+                cmd.Parameters.AddWithValue("@regAddr", registerAddress ?? "");
+                cmd.Parameters.AddWithValue("@regCount", registerCount);
+                cmd.Parameters.AddWithValue("@startBit", startBit);
+                cmd.Parameters.AddWithValue("@length", length);
+                cmd.Parameters.AddWithValue("@sysVar", systemVariableName ?? "");
+                cmd.Parameters.AddWithValue("@unit", unit ?? "");
+                cmd.Parameters.AddWithValue("@byteOrder", byteOrder ?? "Inter");
+                cmd.Parameters.AddWithValue("@signed", signed ?? "Unsigned");
+                cmd.Parameters.AddWithValue("@factor", factor);
+                cmd.Parameters.AddWithValue("@offset", offset);
+                cmd.Parameters.AddWithValue("@range", valueRange ?? "");
+                cmd.Parameters.AddWithValue("@orders", orders);
+                cmd.ExecuteNonQuery();
+                return signalId;
             }
         }
+
 
         /// <summary>
         /// 删除Modbus寄存器
