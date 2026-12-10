@@ -1189,6 +1189,8 @@ namespace ChargeDebug.Form
                     hexFileCache[filePath] = hexData;
                 }
 
+                int times = 10;
+
                 // 直接使用解析时生成的块
                 for (int i = 0; i < hexData.Blocks.Count; i++)
                 {
@@ -1199,8 +1201,7 @@ namespace ChargeDebug.Form
                     bool blockSuccess = false;
                     int retryCount = 0;
                     const int maxRetries = 5;
-                    int times = 25;
-
+                    
                     // 重试机制：最多尝试5次
                     while (!blockSuccess && retryCount < maxRetries)
                     {
